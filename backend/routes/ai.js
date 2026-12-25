@@ -46,7 +46,7 @@ router.post("/classify-pending", async (req, res) => {
   let done = 0; const errors = [];
 
   // New per-reply rows.
-  const replyRows = db.prepare(
+  const replyRows = await db.prepare(
     `SELECT id FROM replies WHERE category IS NULL OR category = '' LIMIT 100`
   ).all();
   for (const r of replyRows) {
@@ -56,7 +56,7 @@ router.post("/classify-pending", async (req, res) => {
 
   // Legacy: replies detected before the replies table existed live only on the
   // history row. Classify those too so nothing is left unlabeled.
-  const legacy = db.prepare(
+  const legacy = await db.prepare(
     `SELECT id FROM history
      WHERE replied_at IS NOT NULL
        AND (reply_category IS NULL OR reply_category = '')

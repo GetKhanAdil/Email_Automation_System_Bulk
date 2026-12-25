@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { api } from "../lib/api.js";
+import { api, API_BASE } from "../lib/api.js";
 import { useToast } from "../lib/toast.jsx";
 import StatusBadge from "../components/StatusBadge.jsx";
 import { IconSearch, IconDownload, IconTrash, IconX, IconCheck } from "../components/Icons.jsx";
@@ -54,7 +54,7 @@ export default function History() {
   useEffect(() => { load(); /* eslint-disable-next-line */ }, [status]);
 
   const exportCsv = () => {
-    window.open("/api/history/export", "_blank");
+    window.open(`${API_BASE}/history/export`, "_blank");
   };
 
   const clearAll = async () => {

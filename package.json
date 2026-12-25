@@ -3,6 +3,9 @@
   "version": "1.0.0",
   "description": "MailFlow — Email Automation System for Placement Coordinators",
   "private": true,
+  "engines": {
+    "node": ">=20 <23"
+  },
   "scripts": {
     "install:all": "cd backend && npm install && cd ../frontend && npm install",
     "dev:backend": "cd backend && npm start",

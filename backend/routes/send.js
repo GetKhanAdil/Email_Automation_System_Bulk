@@ -2,12 +2,12 @@ import { Router } from "express";
 import multer from "multer";
 import { randomUUID } from "crypto";
 import path from "path";
-import fs from "fs";
 import { fileURLToPath } from "url";
 import { dirname } from "path";
 import db from "../db/database.js";
 import { renderTemplate, sendOne, markdownToHtml } from "../mailer.js";
 import { getSettings } from "../db/settings.js";
+import { asyncHandler } from "../middleware/errorHandler.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const router = Router();
@@ -21,7 +21,6 @@ const upload = multer({ storage });
 
 // In-memory control flags per batch (cancel / running state)
 const batchControl = new Map();
-
 // Batch IDs currently being processed — prevents concurrent duplicate sends.
 const runningBatches = new Set();
 
@@ -41,12 +40,12 @@ function templateExtra(settings) {
   };
 }
 
-function upsertCompanyFromRow(row = {}) {
+async function upsertCompanyFromRow(row = {}) {
   const email = recipientEmail(row);
   const companyName = row.company_name || row.company || "";
   if (!email || !companyName) return;
 
-  db.prepare(`
+  await db.prepare(`
     INSERT INTO companies (
       company_name, hr_name, designation, hr_email, phone, website, linkedin,
       industry, city, state, country, status, follow_up_date, meeting_date,
@@ -73,29 +72,17 @@ function upsertCompanyFromRow(row = {}) {
       notes = COALESCE(NULLIF(excluded.notes, ''), companies.notes),
       updated_at = datetime('now')
   `).run(
-    companyName,
-    row.hr_name || row.contact_name || "",
-    row.designation || "",
-    email,
-    row.phone || row.contact_number || "",
-    row.website || row.company_website || "",
-    row.linkedin || "",
-    row.industry || "",
-    row.city || "",
-    row.state || "",
-    row.country || "",
-    row.follow_up_date || "",
-    row.meeting_date || "",
-    row.meeting_link || "",
-    row.student_count || "",
-    row.job_role || row.role || "",
-    row.brochure_link || "",
-    row.notes || ""
+    companyName, row.hr_name || row.contact_name || "", row.designation || "", email,
+    row.phone || row.contact_number || "", row.website || row.company_website || "",
+    row.linkedin || "", row.industry || "", row.city || "", row.state || "",
+    row.country || "", row.follow_up_date || "", row.meeting_date || "",
+    row.meeting_link || "", row.student_count || "", row.job_role || row.role || "",
+    row.brochure_link || "", row.notes || ""
   );
 }
 
-function markCompanyContacted(email) {
-  db.prepare(`
+async function markCompanyContacted(email) {
+  await db.prepare(`
     UPDATE companies
     SET last_contact_date = date('now'),
         status = CASE WHEN status = 'New' THEN 'Contacted' ELSE status END,
@@ -104,11 +91,6 @@ function markCompanyContacted(email) {
   `).run(email);
 }
 
-/**
- * Attachments for one history row.
- * The DB column is authoritative; the in-memory batch Map is only a fallback
- * for rows queued before this column existed.
- */
 function rowAttachments(item, fallback = []) {
   if (!item.attachments) return fallback;
   try {
@@ -122,20 +104,15 @@ function rowAttachments(item, fallback = []) {
 // ---- Upload attachments (returns stored paths) ----
 router.post("/attachments", upload.array("files", 20), (req, res) => {
   const files = (req.files || []).map((f) => ({
-    filename: f.originalname,
-    path: f.path,
-    storedName: f.filename,
+    filename: f.originalname, path: f.path, storedName: f.filename,
   }));
   res.json({ files });
 });
 
-/**
- * Preview: render subject+body for each row without sending.
- * body: { templateId, rows }
- */
-router.post("/preview", (req, res) => {
+/** Preview: render subject+body for each row without sending. */
+router.post("/preview", asyncHandler(async (req, res) => {
   const { templateId, rows = [] } = req.body;
-  const tpl = db.prepare("SELECT * FROM templates WHERE id = ?").get(templateId);
+  const tpl = await db.prepare("SELECT * FROM templates WHERE id = ?").get(templateId);
   if (!tpl) return res.status(404).json({ error: "Template not found" });
   const s = getSettings();
 
@@ -146,29 +123,19 @@ router.post("/preview", (req, res) => {
       student_name: row.student_name || row.hr_name || "",
       subject: renderTemplate(tpl.subject, row, templateExtra(s)),
       body,
-      // Exactly what the recipient's mail client will render, so the preview
-      // isn't showing raw ** markers for text that will arrive bold.
       bodyHtml: markdownToHtml(body),
     };
   });
   res.json({ preview, count: rows.length });
-});
+}));
 
-/**
- * Which of these recipients have already been mailed recently?
- * body: { rows, days }  ->  { duplicates: [{ email, company, last_sent_at, times }] }
- *
- * Called before queueing so the coordinator can decide what to do. Mailing the
- * same HR contact twice in a few weeks is how a placement cell gets ignored —
- * and on a shared mailbox it is easy to do by accident, because another
- * coordinator may have already contacted them.
- */
-router.post("/check-duplicates", (req, res) => {
+/** Which of these recipients have already been mailed recently? */
+router.post("/check-duplicates", asyncHandler(async (req, res) => {
   const { rows = [], days = 30 } = req.body;
   if (!rows.length) return res.json({ duplicates: [] });
 
   const lookup = db.prepare(
-    `SELECT email, company, MAX(sent_at) AS last_sent_at, COUNT(*) AS times
+    `SELECT MAX(email) AS email, MAX(company) AS company, MAX(sent_at) AS last_sent_at, COUNT(*) AS times
      FROM history
      WHERE lower(email) = ?
        AND status = 'sent'
@@ -185,7 +152,7 @@ router.post("/check-duplicates", (req, res) => {
     if (!email || seen.has(email)) continue;
     seen.add(email);
 
-    const hit = lookup.get(email, Number(days));
+    const hit = await lookup.get(email, Number(days));
     if (hit) {
       duplicates.push({
         email,
@@ -200,19 +167,14 @@ router.post("/check-duplicates", (req, res) => {
   }
 
   res.json({ duplicates, checked: seen.size, days: Number(days) });
-});
+}));
 
-/**
- * How many sends are left today.
- * The cap is the whole account's daily ceiling (shared by all coordinators),
- * so this counts every 'sent' row today, not just the current user's.
- */
-function sentToday() {
-  return db
-    .prepare(
-      "SELECT COUNT(*) AS n FROM history WHERE status = 'sent' AND date(sent_at) = date('now','localtime')"
-    )
-    .get().n;
+/** How many sends are left today. */
+async function sentToday() {
+  const row = await db
+    .prepare("SELECT COUNT(*) AS n FROM history WHERE status = 'sent' AND date(sent_at) = date('now','localtime')")
+    .get();
+  return row.n;
 }
 
 function dailyCap() {
@@ -221,77 +183,57 @@ function dailyCap() {
   return Number.isFinite(n) && n > 0 ? n : 150;
 }
 
-router.get("/quota", (req, res) => {
+router.get("/quota", asyncHandler(async (req, res) => {
   const cap = dailyCap();
-  const used = sentToday();
+  const used = await sentToday();
   res.json({ cap, used, remaining: Math.max(0, cap - used) });
-});
+}));
 
-/**
- * Queue a batch. body: { templateId, rows, attachments, scheduledAt }
- * Creates history entries with status 'pending' and returns batchId.
- */
-router.post("/queue", (req, res) => {
+/** Queue a batch. body: { templateId, rows, attachments, scheduledAt } */
+router.post("/queue", asyncHandler(async (req, res) => {
   const { templateId, rows = [], attachments = [], scheduledAt: rawSchedule = null } = req.body;
 
-  // datetime-local gives "2026-07-28T15:05". SQLite's datetime() wants
-  // "2026-07-28 15:05:00" — without this the scheduler's comparison never
-  // matches and the mail sits pending forever.
   const scheduledAt = rawSchedule
     ? rawSchedule.replace("T", " ").slice(0, 16) + ":00"
     : null;
-  const tpl = db.prepare("SELECT * FROM templates WHERE id = ?").get(templateId);
+  const tpl = await db.prepare("SELECT * FROM templates WHERE id = ?").get(templateId);
   if (!tpl) return res.status(404).json({ error: "Template not found" });
   if (!rows.length) return res.status(400).json({ error: "No recipients" });
 
   const s = getSettings();
   const batchId = randomUUID();
   const attachmentsJson = attachments.length ? JSON.stringify(attachments) : null;
-  const remainingToday = Math.max(0, dailyCap() - sentToday());
+  const remainingToday = Math.max(0, dailyCap() - (await sentToday()));
   const insert = db.prepare(`
     INSERT INTO history (student_name, email, company, role, subject, body, status, template_id, batch_id, scheduled_at, in_reply_to, attachments)
     VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?)
   `);
 
-  const tx = db.transaction(() => {
+  const tx = db.transaction(async () => {
     for (const row of rows) {
       const body = renderTemplate(tpl.body, row, templateExtra(s));
       const subject = renderTemplate(tpl.subject, row, templateExtra(s));
       const email = recipientEmail(row);
-      upsertCompanyFromRow(row);
-      insert.run(
-        row.student_name || row.hr_name || "",
-        email,
-        row.company_name || row.company || "",
-        row.job_role || row.role || "",
-        subject,
-        body,
-        templateId,
-        batchId,
-        scheduledAt,
-        row.__in_reply_to || null,
-        attachmentsJson
+      await upsertCompanyFromRow(row);
+      await insert.run(
+        row.student_name || row.hr_name || "", email,
+        row.company_name || row.company || "", row.job_role || row.role || "",
+        subject, body, templateId, batchId, scheduledAt,
+        row.__in_reply_to || null, attachmentsJson
       );
     }
   });
-  tx();
+  await tx();
 
-  // Store attachments association on the batch (in-memory + we pass at send time)
   batchControl.set(batchId, { cancelled: false, attachments });
 
   res.status(201).json({
-    batchId,
-    queued: rows.length,
-    scheduledAt,
-    remainingToday, // how many of these can actually go out today
+    batchId, queued: rows.length, scheduledAt, remainingToday,
     cappedToday: !scheduledAt && rows.length > remainingToday,
   });
-});
+}));
 
-/**
- * Process a batch now (streams progress via SSE).
- * GET /send/process/:batchId
- */
+/** Process a batch now (streams progress via SSE). */
 router.get("/process/:batchId", async (req, res) => {
   const { batchId } = req.params;
   res.setHeader("Content-Type", "text/event-stream");
@@ -306,144 +248,116 @@ router.get("/process/:batchId", async (req, res) => {
   const send = (event, data) =>
     res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
 
-  // GUARD 1 — one processor per batch.
-  // EventSource reconnects on its own, and the Resume button opens a second
-  // stream. Without this, two loops read the same 'pending' rows and every
-  // recipient gets the mail twice.
   if (runningBatches.has(batchId)) {
     send("error", { message: "This batch is already being sent." });
     return res.end();
   }
   runningBatches.add(batchId);
 
-  // GUARD 2 — stop work if the browser goes away, instead of sending into the void.
   let aborted = false;
   req.on("close", () => { aborted = true; });
 
-  const pending = db
-    .prepare("SELECT * FROM history WHERE batch_id = ? AND status IN ('pending','failed') ORDER BY id ASC")
-    .all(batchId);
+  try {
+    const pending = await db
+      .prepare("SELECT * FROM history WHERE batch_id = ? AND status IN ('pending','failed') ORDER BY id ASC")
+      .all(batchId);
 
-  // Daily cap: send only up to today's remaining allowance. The rest stay
-  // 'pending' in this same batch, ready to continue tomorrow (or when the user
-  // resumes) — this is the "store the leftovers" behaviour.
-  const cap = dailyCap();
-  const already = sentToday();
-  let budget = Math.max(0, cap - already);
+    const cap = dailyCap();
+    const already = await sentToday();
+    let budget = Math.max(0, cap - already);
 
-  send("start", { total: pending.length, budget, cap });
+    send("start", { total: pending.length, budget, cap });
 
-  if (budget <= 0) {
-    send("capped", { sent: 0, held: pending.length, cap });
-    runningBatches.delete(batchId);
-    return res.end();
-  }
-
-  let sent = 0;
-  let failed = 0;
-
-  for (let i = 0; i < pending.length; i++) {
-    if (batchControl.get(batchId)?.cancelled) {
-      send("cancelled", { sent, failed, remaining: pending.length - i });
-      runningBatches.delete(batchId);
-      res.end();
-      return;
-    }
-
-    if (aborted) break;
-
-    // Out of today's allowance — leave the rest pending for next time.
     if (budget <= 0) {
-      send("capped", { sent, held: pending.length - i, cap });
-      break;
+      send("capped", { sent: 0, held: pending.length, cap });
+      runningBatches.delete(batchId);
+      return res.end();
     }
 
-    const item = pending[i];
+    let sent = 0;
+    let failed = 0;
 
-    // GUARD 3 — claim the row atomically. If another process already moved it
-    // out of 'pending', changes === 0 and we skip instead of sending twice.
-    const claimed = db
-      .prepare(
-        "UPDATE history SET status = 'sending' WHERE id = ? AND status IN ('pending','failed')"
-      )
-      .run(item.id);
-    if (claimed.changes === 0) continue;
+    for (let i = 0; i < pending.length; i++) {
+      if (batchControl.get(batchId)?.cancelled) {
+        send("cancelled", { sent, failed, remaining: pending.length - i });
+        runningBatches.delete(batchId);
+        res.end();
+        return;
+      }
+      if (aborted) break;
+      if (budget <= 0) {
+        send("capped", { sent, held: pending.length - i, cap });
+        break;
+      }
 
-    send("progress", { index: i + 1, total: pending.length, email: item.email, status: "sending" });
+      const item = pending[i];
 
-    try {
-      const result = await sendOne({
-        to: item.email,
-        subject: item.subject,
-        body: item.body,
-        attachments: rowAttachments(item, attachments),
-        inReplyTo: item.in_reply_to || null,
-      });
-      markCompanyContacted(item.email);
-      db.prepare(
-        `UPDATE history
-         SET status = 'sent', sent_at = datetime('now'), error = NULL, message_id = ?
-         WHERE id = ?`
-      ).run(result?.messageId || null, item.id);
-      budget--;
-      sent++;
-      send("progress", { index: i + 1, total: pending.length, email: item.email, status: "sent" });
-    } catch (err) {
-      db.prepare("UPDATE history SET status = 'failed', error = ? WHERE id = ?").run(
-        err.message,
-        item.id
-      );
-      failed++;
-      send("progress", {
-        index: i + 1,
-        total: pending.length,
-        email: item.email,
-        status: "failed",
-        error: err.message,
-      });
+      // Claim the row atomically — if another process took it, skip.
+      const claimed = await db
+        .prepare("UPDATE history SET status = 'sending' WHERE id = ? AND status IN ('pending','failed')")
+        .run(item.id);
+      if (claimed.changes === 0) continue;
+
+      send("progress", { index: i + 1, total: pending.length, email: item.email, status: "sending" });
+
+      try {
+        const result = await sendOne({
+          to: item.email, subject: item.subject, body: item.body,
+          attachments: rowAttachments(item, attachments),
+          inReplyTo: item.in_reply_to || null,
+        });
+        await markCompanyContacted(item.email);
+        await db.prepare(
+          `UPDATE history SET status = 'sent', sent_at = datetime('now'), error = NULL, message_id = ? WHERE id = ?`
+        ).run(result?.messageId || null, item.id);
+        budget--;
+        sent++;
+        send("progress", { index: i + 1, total: pending.length, email: item.email, status: "sent" });
+      } catch (err) {
+        await db.prepare("UPDATE history SET status = 'failed', error = ? WHERE id = ?").run(err.message, item.id);
+        failed++;
+        send("progress", {
+          index: i + 1, total: pending.length, email: item.email, status: "failed", error: err.message,
+        });
+      }
+
+      await new Promise((r) => setTimeout(r, 2000));
     }
 
-    // Delay between emails to be gentle on Gmail rate limits / reduce spam flags
-    await new Promise((r) => setTimeout(r, 2000));
+    runningBatches.delete(batchId);
+    send("done", { sent, failed, total: pending.length });
+    res.end();
+  } catch (err) {
+    runningBatches.delete(batchId);
+    send("error", { message: err.message });
+    res.end();
   }
-
-  runningBatches.delete(batchId);
-  send("done", { sent, failed, total: pending.length });
-  res.end();
 });
 
-/**
- * Batches that are queued but not sent yet.
- * Grouped by batch so the UI can cancel or move the whole send in one action.
- */
-router.get("/scheduled", (req, res) => {
-  const rows = db
-    .prepare(
-      `SELECT h.batch_id,
-              h.scheduled_at,
-              COUNT(*)                                   AS total,
-              SUM(h.status = 'pending')                  AS pending,
-              SUM(h.status = 'sent')                     AS sent,
-              MIN(h.subject)                             AS subject,
-              t.name                                     AS template_name,
-              GROUP_CONCAT(DISTINCT h.company)           AS companies
-       FROM history h
-       LEFT JOIN templates t ON t.id = h.template_id
-       WHERE h.scheduled_at IS NOT NULL
-         AND h.status = 'pending'
-       GROUP BY h.batch_id, h.scheduled_at
-       ORDER BY h.scheduled_at ASC`
-    )
-    .all();
+/** Batches that are queued but not sent yet (scheduled). */
+router.get("/scheduled", asyncHandler(async (req, res) => {
+  const rows = await db.prepare(
+    `SELECT h.batch_id,
+            h.scheduled_at,
+            COUNT(*)                                                     AS total,
+            SUM(CASE WHEN h.status = 'pending' THEN 1 ELSE 0 END)        AS pending,
+            SUM(CASE WHEN h.status = 'sent' THEN 1 ELSE 0 END)           AS sent,
+            MIN(h.subject)                                               AS subject,
+            t.name                                                       AS template_name,
+            string_agg(DISTINCT h.company, ',')                          AS companies
+     FROM history h
+     LEFT JOIN templates t ON t.id = h.template_id
+     WHERE h.scheduled_at IS NOT NULL
+       AND h.status = 'pending'
+     GROUP BY h.batch_id, h.scheduled_at, t.name
+     ORDER BY h.scheduled_at ASC`
+  ).all();
   res.json(rows);
-});
+}));
 
-/**
- * Cancel a scheduled batch. Only rows still waiting are cancelled — anything
- * already sent stays in history, because it genuinely went out.
- */
-router.post("/scheduled/:batchId/cancel", (req, res) => {
-  const result = db
+/** Cancel a scheduled batch. */
+router.post("/scheduled/:batchId/cancel", asyncHandler(async (req, res) => {
+  const result = await db
     .prepare("UPDATE history SET status = 'cancelled' WHERE batch_id = ? AND status = 'pending'")
     .run(req.params.batchId);
 
@@ -451,35 +365,29 @@ router.post("/scheduled/:batchId/cancel", (req, res) => {
   if (control) control.cancelled = true;
 
   res.json({ ok: true, cancelled: result.changes });
-});
+}));
 
 /** Move a scheduled batch to a different time. */
-router.post("/scheduled/:batchId/reschedule", (req, res) => {
+router.post("/scheduled/:batchId/reschedule", asyncHandler(async (req, res) => {
   const { scheduledAt } = req.body || {};
   if (!scheduledAt) return res.status(400).json({ error: "scheduledAt is required" });
 
-  const result = db
-    .prepare(
-      "UPDATE history SET scheduled_at = ? WHERE batch_id = ? AND status = 'pending'"
-    )
+  const result = await db
+    .prepare("UPDATE history SET scheduled_at = ? WHERE batch_id = ? AND status = 'pending'")
     .run(scheduledAt, req.params.batchId);
   res.json({ ok: true, moved: result.changes });
-});
+}));
 
 /** Undo a cancel, as long as nothing has been sent in the meantime. */
-router.post("/scheduled/:batchId/restore", (req, res) => {
-  const result = db
+router.post("/scheduled/:batchId/restore", asyncHandler(async (req, res) => {
+  const result = await db
     .prepare("UPDATE history SET status = 'pending' WHERE batch_id = ? AND status = 'cancelled'")
     .run(req.params.batchId);
   res.json({ ok: true, restored: result.changes });
-});
+}));
 
-/**
- * Cancel individual queued rows (used from the History page).
- * body: { ids: [1,2,3] }
- * Only rows still waiting can be cancelled — 'sent' rows are left untouched.
- */
-router.post("/rows/cancel", (req, res) => {
+/** Cancel individual queued rows (used from the History page). */
+router.post("/rows/cancel", asyncHandler(async (req, res) => {
   const ids = Array.isArray(req.body?.ids) ? req.body.ids : [];
   if (!ids.length) return res.status(400).json({ error: "No rows selected" });
 
@@ -487,15 +395,15 @@ router.post("/rows/cancel", (req, res) => {
     "UPDATE history SET status = 'cancelled' WHERE id = ? AND status IN ('pending','failed')"
   );
   let cancelled = 0;
-  db.transaction(() => {
-    for (const id of ids) cancelled += stmt.run(id).changes;
+  await db.transaction(async () => {
+    for (const id of ids) cancelled += (await stmt.run(id)).changes;
   })();
 
   res.json({ ok: true, cancelled, skipped: ids.length - cancelled });
-});
+}));
 
 /** Put cancelled rows back in the queue. */
-router.post("/rows/restore", (req, res) => {
+router.post("/rows/restore", asyncHandler(async (req, res) => {
   const ids = Array.isArray(req.body?.ids) ? req.body.ids : [];
   if (!ids.length) return res.status(400).json({ error: "No rows selected" });
 
@@ -503,38 +411,33 @@ router.post("/rows/restore", (req, res) => {
     "UPDATE history SET status = 'pending' WHERE id = ? AND status = 'cancelled'"
   );
   let restored = 0;
-  db.transaction(() => {
-    for (const id of ids) restored += stmt.run(id).changes;
+  await db.transaction(async () => {
+    for (const id of ids) restored += (await stmt.run(id)).changes;
   })();
 
   res.json({ ok: true, restored });
-});
+}));
 
-/**
- * Batches with recipients still waiting (held by the daily cap or not yet run).
- * Immediate sends only — scheduled batches have their own panel.
- */
-router.get("/pending-batches", (req, res) => {
-  const rows = db
-    .prepare(
-      `SELECT h.batch_id,
-              COUNT(*)                        AS total,
-              SUM(h.status = 'pending')       AS pending,
-              SUM(h.status = 'sent')          AS sent,
-              MIN(h.created_at)               AS created_at,
-              MIN(h.subject)                  AS subject,
-              t.name                          AS template_name,
-              GROUP_CONCAT(DISTINCT h.company) AS companies
-       FROM history h
-       LEFT JOIN templates t ON t.id = h.template_id
-       WHERE h.scheduled_at IS NULL
-       GROUP BY h.batch_id
-       HAVING pending > 0
-       ORDER BY created_at DESC`
-    )
-    .all();
+/** Batches with recipients still waiting (held by the daily cap or not yet run). */
+router.get("/pending-batches", asyncHandler(async (req, res) => {
+  const rows = await db.prepare(
+    `SELECT h.batch_id,
+            COUNT(*)                                                AS total,
+            SUM(CASE WHEN h.status = 'pending' THEN 1 ELSE 0 END)   AS pending,
+            SUM(CASE WHEN h.status = 'sent' THEN 1 ELSE 0 END)      AS sent,
+            MIN(h.created_at)                                       AS created_at,
+            MIN(h.subject)                                          AS subject,
+            t.name                                                  AS template_name,
+            string_agg(DISTINCT h.company, ',')                     AS companies
+     FROM history h
+     LEFT JOIN templates t ON t.id = h.template_id
+     WHERE h.scheduled_at IS NULL
+     GROUP BY h.batch_id, t.name
+     HAVING SUM(CASE WHEN h.status = 'pending' THEN 1 ELSE 0 END) > 0
+     ORDER BY created_at DESC`
+  ).all();
   res.json(rows);
-});
+}));
 
 // Cancel a running batch
 router.post("/cancel/:batchId", (req, res) => {
@@ -543,7 +446,7 @@ router.post("/cancel/:batchId", (req, res) => {
   res.json({ ok: true });
 });
 
-// Resume: clear cancel flag (re-run process endpoint to continue pending)
+// Resume: clear cancel flag
 router.post("/resume/:batchId", (req, res) => {
   const c = batchControl.get(req.params.batchId) || { attachments: [] };
   c.cancelled = false;
@@ -552,14 +455,14 @@ router.post("/resume/:batchId", (req, res) => {
 });
 
 // Retry all failed (optionally in a batch)
-router.post("/retry", (req, res) => {
+router.post("/retry", asyncHandler(async (req, res) => {
   const { batchId } = req.body;
   if (batchId) {
-    db.prepare("UPDATE history SET status = 'pending' WHERE batch_id = ? AND status = 'failed'").run(batchId);
+    await db.prepare("UPDATE history SET status = 'pending' WHERE batch_id = ? AND status = 'failed'").run(batchId);
   } else {
-    db.prepare("UPDATE history SET status = 'pending' WHERE status = 'failed'").run();
+    await db.prepare("UPDATE history SET status = 'pending' WHERE status = 'failed'").run();
   }
   res.json({ ok: true });
-});
+}));
 
 export default router;

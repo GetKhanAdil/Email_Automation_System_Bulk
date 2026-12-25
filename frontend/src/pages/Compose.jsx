@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { api } from "../lib/api.js";
+import { api, API_BASE } from "../lib/api.js";
 import { useToast } from "../lib/toast.jsx";
 import StatusBadge from "../components/StatusBadge.jsx";
 import { IconUpload, IconSend, IconClock, IconX, IconCheck } from "../components/Icons.jsx";
@@ -186,7 +186,7 @@ export default function Compose() {
 
   const runBatch = (id, total) => {
     setProgress({ done: 0, total, sent: 0, failed: 0, current: "" });
-    const es = new EventSource(`/api/send/process/${id}`);
+    const es = new EventSource(`${API_BASE}/send/process/${id}`);
     evtRef.current = es;
 
     es.addEventListener("progress", (ev) => {

@@ -1,0 +1,34 @@
+# Render Blueprint — MailFlow backend API (free tier).
+# Frontend is deployed separately on Vercel; database is Neon Postgres.
+#
+# Usage:
+#   1. Push this repo to GitHub.
+#   2. Render Dashboard -> New -> Blueprint -> pick this repo.
+#   3. Set DATABASE_URL (Neon), GROQ_KEYS, and CORS_ORIGINS (your Vercel URL).
+#   4. Deploy. The service sleeps after ~15 min idle on free; first request then
+#      takes ~1 min to wake. Data lives in Neon, so nothing is lost on sleep.
+
+services:
+  - type: web
+    name: mailflow-api
+    runtime: node
+    plan: free
+    rootDir: backend
+    buildCommand: npm install
+    startCommand: npm start
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: NODE_VERSION
+        value: "22"
+      - key: DATABASE_URL          # Neon pooled connection string (…?sslmode=require)
+        sync: false
+      - key: CORS_ORIGINS          # your Vercel URL, e.g. https://mailflow.vercel.app
+        sync: false
+      - key: GROQ_KEYS             # comma-separated Groq keys (optional)
+        sync: false
+      - key: APP_PASSCODE
+        sync: false
+      - key: DB_TIMEZONE
+        value: Asia/Kolkata

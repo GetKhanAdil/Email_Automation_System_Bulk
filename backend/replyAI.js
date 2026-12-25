@@ -47,7 +47,7 @@ function hashText(str) {
 }
 
 export async function classifyReply(historyId) {
-  const row = db.prepare("SELECT * FROM history WHERE id = ?").get(historyId);
+  const row = await db.prepare("SELECT * FROM history WHERE id = ?").get(historyId);
   if (!row) throw new Error("Row not found");
   const text = stripQuoted(row.reply_body || row.reply_snippet);
   if (!text) throw new Error("No reply text to classify");
@@ -65,7 +65,7 @@ export async function classifyReply(historyId) {
   try { parsed = JSON.parse(raw); } catch { parsed = { category: "other", confidence: 0 }; }
   const category = CATEGORIES.includes(parsed.category) ? parsed.category : "other";
 
-  db.prepare("UPDATE history SET reply_category = ?, reply_cache_key = ? WHERE id = ?").run(category, key, historyId);
+  await db.prepare("UPDATE history SET reply_category = ?, reply_cache_key = ? WHERE id = ?").run(category, key, historyId);
   return { category, confidence: parsed.confidence, reason: parsed.reason, cached: false };
 }
 
@@ -74,7 +74,7 @@ export async function classifyReply(historyId) {
  * Also mirrors the category onto the parent history row as the "latest status".
  */
 export async function classifyReplyRow(replyId) {
-  const r = db.prepare("SELECT * FROM replies WHERE id = ?").get(replyId);
+  const r = await db.prepare("SELECT * FROM replies WHERE id = ?").get(replyId);
   if (!r) throw new Error("Reply not found");
   const text = stripQuoted(r.body || r.subject);
   if (!text) throw new Error("No reply text");
@@ -90,9 +90,9 @@ export async function classifyReplyRow(replyId) {
   try { parsed = JSON.parse(raw); } catch { parsed = { category: "other", confidence: 0 }; }
   const category = CATEGORIES.includes(parsed.category) ? parsed.category : "other";
 
-  db.prepare("UPDATE replies SET category = ?, cache_key = ? WHERE id = ?").run(category, key, replyId);
+  await db.prepare("UPDATE replies SET category = ?, cache_key = ? WHERE id = ?").run(category, key, replyId);
   // Mirror the latest reply's category onto the history row for the list view.
-  db.prepare("UPDATE history SET reply_category = ? WHERE id = ?").run(category, r.history_id);
+  await db.prepare("UPDATE history SET reply_category = ? WHERE id = ?").run(category, r.history_id);
   return { category, confidence: parsed.confidence, cached: false };
 }
 
@@ -104,10 +104,10 @@ Rules:
 - Sign off as "Placement Cell, Jamia Millia Islamia".`;
 
 export async function suggestReply(historyId) {
-  const row = db.prepare("SELECT * FROM history WHERE id = ?").get(historyId);
+  const row = await db.prepare("SELECT * FROM history WHERE id = ?").get(historyId);
   if (!row) throw new Error("Row not found");
   // Prefer the most recent reply in the thread, fall back to the snapshot.
-  const latest = db.prepare(
+  const latest = await db.prepare(
     "SELECT body FROM replies WHERE history_id = ? ORDER BY received_at DESC, id DESC LIMIT 1"
   ).get(historyId);
   const text = stripQuoted(latest?.body || row.reply_body || row.reply_snippet || "");

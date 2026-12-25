@@ -1,10 +1,11 @@
 import { Router } from "express";
 import db from "../db/database.js";
+import { asyncHandler } from "../middleware/errorHandler.js";
 
 const router = Router();
 
 // List history with filters: status, company, student, email, date, batchId, q
-router.get("/", (req, res) => {
+router.get("/", asyncHandler(async (req, res) => {
   const { status, company, student, email, date, batchId, q } = req.query;
   const where = [];
   const params = [];
@@ -24,12 +25,12 @@ router.get("/", (req, res) => {
     "SELECT * FROM history" +
     (where.length ? " WHERE " + where.join(" AND ") : "") +
     " ORDER BY created_at DESC, id DESC LIMIT 1000";
-  res.json(db.prepare(sql).all(...params));
-});
+  res.json(await db.prepare(sql).all(...params));
+}));
 
 // Export as CSV
-router.get("/export", (req, res) => {
-  const rows = db.prepare("SELECT * FROM history ORDER BY created_at DESC").all();
+router.get("/export", asyncHandler(async (req, res) => {
+  const rows = await db.prepare("SELECT * FROM history ORDER BY created_at DESC").all();
   const headers = ["id", "student_name", "email", "company", "role", "subject", "status", "error", "sent_at", "created_at"];
   const escape = (v) => `"${String(v ?? "").replace(/"/g, '""')}"`;
   const csv = [
@@ -39,12 +40,12 @@ router.get("/export", (req, res) => {
   res.setHeader("Content-Type", "text/csv");
   res.setHeader("Content-Disposition", "attachment; filename=email_history.csv");
   res.send(csv);
-});
+}));
 
 // Clear history
-router.delete("/", (req, res) => {
-  db.prepare("DELETE FROM history").run();
+router.delete("/", asyncHandler(async (req, res) => {
+  await db.prepare("DELETE FROM history").run();
   res.json({ ok: true });
-});
+}));
 
 export default router;

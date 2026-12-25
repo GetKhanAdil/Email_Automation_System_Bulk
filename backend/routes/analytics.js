@@ -1,10 +1,11 @@
 import { Router } from "express";
 import db from "../db/database.js";
+import { asyncHandler } from "../middleware/errorHandler.js";
 
 const router = Router();
 
-router.get("/", (req, res) => {
-  const totals = db.prepare(`
+router.get("/", asyncHandler(async (req, res) => {
+  const totals = await db.prepare(`
     SELECT
       COUNT(*) AS total,
       SUM(CASE WHEN status = 'sent' THEN 1 ELSE 0 END) AS sent,
@@ -13,16 +14,16 @@ router.get("/", (req, res) => {
     FROM history
   `).get();
 
-  const today = db.prepare(`
+  const today = await db.prepare(`
     SELECT
-      SUM(CASE WHEN status = 'sent' THEN 1 ELSE 0 END) AS sentToday,
-      SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS failedToday,
-      SUM(CASE WHEN status IN ('pending','sending') THEN 1 ELSE 0 END) AS pendingToday
+      SUM(CASE WHEN status = 'sent' THEN 1 ELSE 0 END) AS "sentToday",
+      SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS "failedToday",
+      SUM(CASE WHEN status IN ('pending','sending') THEN 1 ELSE 0 END) AS "pendingToday"
     FROM history WHERE date(created_at) = date('now')
   `).get();
 
   // Last 7 days sent counts for a simple chart
-  const daily = db.prepare(`
+  const daily = await db.prepare(`
     SELECT date(created_at) AS day,
       SUM(CASE WHEN status = 'sent' THEN 1 ELSE 0 END) AS sent,
       SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS failed
@@ -36,15 +37,15 @@ router.get("/", (req, res) => {
   const sent = totals.sent || 0;
   const successRate = total ? Math.round((sent / total) * 100) : 0;
 
-  const crm = db.prepare(`
+  const crm = await db.prepare(`
     SELECT
-      COUNT(*) AS totalCompanies,
-      SUM(CASE WHEN date(last_contact_date) = date('now') THEN 1 ELSE 0 END) AS companiesContactedToday,
-      SUM(CASE WHEN follow_up_date IS NOT NULL AND date(follow_up_date) <= date('now') AND status NOT IN ('Closed','Not Interested') THEN 1 ELSE 0 END) AS followupsDue,
-      SUM(CASE WHEN meeting_date IS NOT NULL AND date(meeting_date) >= date('now') THEN 1 ELSE 0 END) AS meetingsScheduled,
-      SUM(CASE WHEN status IN ('Interested','Meeting Scheduled','Internship Partner','Placement Partner') THEN 1 ELSE 0 END) AS companiesInterested,
-      SUM(CASE WHEN last_reply_date IS NOT NULL THEN 1 ELSE 0 END) AS companiesReplied,
-      SUM(CASE WHEN follow_up_date IS NOT NULL AND status NOT IN ('Closed','Not Interested') THEN 1 ELSE 0 END) AS pendingFollowups
+      COUNT(*) AS "totalCompanies",
+      SUM(CASE WHEN date(last_contact_date) = date('now') THEN 1 ELSE 0 END) AS "companiesContactedToday",
+      SUM(CASE WHEN follow_up_date IS NOT NULL AND date(follow_up_date) <= date('now') AND status NOT IN ('Closed','Not Interested') THEN 1 ELSE 0 END) AS "followupsDue",
+      SUM(CASE WHEN meeting_date IS NOT NULL AND date(meeting_date) >= date('now') THEN 1 ELSE 0 END) AS "meetingsScheduled",
+      SUM(CASE WHEN status IN ('Interested','Meeting Scheduled','Internship Partner','Placement Partner') THEN 1 ELSE 0 END) AS "companiesInterested",
+      SUM(CASE WHEN last_reply_date IS NOT NULL THEN 1 ELSE 0 END) AS "companiesReplied",
+      SUM(CASE WHEN follow_up_date IS NOT NULL AND status NOT IN ('Closed','Not Interested') THEN 1 ELSE 0 END) AS "pendingFollowups"
     FROM companies
   `).get();
 
@@ -52,7 +53,7 @@ router.get("/", (req, res) => {
     ? Math.round(((crm.companiesReplied || 0) / crm.totalCompanies) * 100)
     : 0;
 
-  const byStatus = db.prepare(`
+  const byStatus = await db.prepare(`
     SELECT status, COUNT(*) AS count
     FROM companies
     GROUP BY status
@@ -83,6 +84,6 @@ router.get("/", (req, res) => {
       byStatus,
     },
   });
-});
+}));
 
 export default router;

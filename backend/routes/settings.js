@@ -18,12 +18,12 @@ router.get("/", (req, res) => {
 });
 
 // Update settings
-router.put("/", (req, res) => {
+router.put("/", async (req, res) => {
   const updates = { ...req.body };
   // Don't overwrite password with the mask value
   if (updates.gmail_app_password === "********") delete updates.gmail_app_password;
   if (updates.groq_api_key === "********") delete updates.groq_api_key;
-  const s = updateSettings(updates);
+  const s = await updateSettings(updates);
   res.json({ ...s, gmail_app_password: s.gmail_app_password ? "********" : "", groq_api_key: s.groq_api_key ? "********" : "" });
 });
 

@@ -12,8 +12,6 @@ router.post("/sync", async (req, res) => {
     const stats = await pollReplies({ autoClassify: true });
     res.json({ ok: true, ...stats });
   } catch (err) {
-    // Surface the real reason in the server log — the toast only has room for
-    // the message, and IMAP failures are usually auth or connectivity.
     console.error("  [replies/sync]", err);
     res.status(400).json({ ok: false, message: err.message || "IMAP sync failed" });
   }
@@ -31,31 +29,29 @@ router.post("/test", async (req, res) => {
 });
 
 /** Everything that got a reply. */
-router.get("/replied", (req, res) => {
-  res.json(
-    db
-      .prepare(
+router.get("/replied", async (req, res, next) => {
+  try {
+    res.json(
+      await db.prepare(
         `SELECT h.*, c.company_name AS company_full, c.hr_name
          FROM history h
          LEFT JOIN companies c ON c.hr_email = h.email
          WHERE h.replied_at IS NOT NULL
          ORDER BY h.replied_at DESC
          LIMIT 500`
-      )
-      .all()
-  );
+      ).all()
+    );
+  } catch (err) { next(err); }
 });
 
 /**
  * Follow-up queue: sent, no reply, older than ?days (default 7).
- * This is the list worth acting on — everything else is either answered
- * or too recent to chase.
  */
-router.get("/follow-up-due", (req, res) => {
-  const days = Number(req.query.days) || 7;
-  res.json(
-    db
-      .prepare(
+router.get("/follow-up-due", async (req, res, next) => {
+  try {
+    const days = Number(req.query.days) || 7;
+    res.json(
+      await db.prepare(
         `SELECT h.*, c.company_name AS company_full, c.hr_name,
                 CAST(julianday('now') - julianday(h.sent_at) AS INTEGER) AS days_since_sent
          FROM history h
@@ -66,15 +62,15 @@ router.get("/follow-up-due", (req, res) => {
            AND julianday('now') - julianday(h.sent_at) >= ?
          ORDER BY h.sent_at ASC
          LIMIT 500`
-      )
-      .all(days)
-  );
+      ).all(days)
+    );
+  } catch (err) { next(err); }
 });
 
 /** Counters for the dashboard tabs. */
-router.get("/summary", (req, res) => {
-  const row = db
-    .prepare(
+router.get("/summary", async (req, res, next) => {
+  try {
+    const row = await db.prepare(
       `SELECT
          COUNT(*) FILTER (WHERE status = 'sent')                              AS sent,
          COUNT(*) FILTER (WHERE replied_at IS NOT NULL)                       AS replied,
@@ -83,55 +79,47 @@ router.get("/summary", (req, res) => {
          COUNT(*) FILTER (WHERE status = 'sent' AND replied_at IS NULL
                             AND julianday('now') - julianday(sent_at) >= 7)   AS follow_up_due
        FROM history`
-    )
-    .get();
+    ).get();
 
-  const s = getSettings();
-  const sent = row.sent || 0;
-  res.json({
-    ...row,
-    reply_rate: sent ? Number(((row.replied / sent) * 100).toFixed(1)) : 0,
-    last_poll: s.imap_last_poll || null,
-  });
+    const s = getSettings();
+    const sent = row.sent || 0;
+    res.json({
+      ...row,
+      reply_rate: sent ? Number(((row.replied / sent) * 100).toFixed(1)) : 0,
+      last_poll: s.imap_last_poll || null,
+    });
+  } catch (err) { next(err); }
 });
 
 /** Full conversation for one row: what we sent, and what came back. */
-router.get("/:id/thread", (req, res) => {
-  const row = db
-    .prepare(
+router.get("/:id/thread", async (req, res, next) => {
+  try {
+    const row = await db.prepare(
       `SELECT h.*, c.company_name AS company_full, c.hr_name, c.phone
        FROM history h
        LEFT JOIN companies c ON c.hr_email = h.email
        WHERE h.id = ?`
-    )
-    .get(req.params.id);
-  if (!row) return res.status(404).json({ error: "Not found" });
+    ).get(req.params.id);
+    if (!row) return res.status(404).json({ error: "Not found" });
 
-  // Everything else ever sent to this address, so the full history is visible.
-  const related = db
-    .prepare(
+    const related = await db.prepare(
       `SELECT id, subject, status, sent_at, replied_at, reply_snippet
        FROM history WHERE lower(email) = lower(?) AND id != ?
        ORDER BY sent_at DESC LIMIT 20`
-    )
-    .all(row.email, row.id);
+    ).all(row.email, row.id);
 
-  // All replies to this thread, oldest first (Option B: full conversation).
-  const replies = db
-    .prepare(
+    const replies = await db.prepare(
       `SELECT id, from_addr, subject, body, received_at, category
        FROM replies WHERE history_id = ?
        ORDER BY received_at ASC, id ASC`
-    )
-    .all(row.id);
+    ).all(row.id);
 
-  res.json({ ...row, related, replies });
+    res.json({ ...row, related, replies });
+  } catch (err) { next(err); }
 });
 
 /**
  * Reply to (or follow up on) a conversation directly from the app.
- * Threads under the original via In-Reply-To and logs a new history row so the
- * next reply can be attributed to this message rather than the first one.
  */
 router.post("/:id/reply", async (req, res) => {
   const { body, subject } = req.body || {};
@@ -139,81 +127,67 @@ router.post("/:id/reply", async (req, res) => {
     return res.status(400).json({ error: "Message body is empty" });
   }
 
-  const orig = db.prepare("SELECT * FROM history WHERE id = ?").get(req.params.id);
+  const orig = await db.prepare("SELECT * FROM history WHERE id = ?").get(req.params.id);
   if (!orig) return res.status(404).json({ error: "Not found" });
 
   const subj =
     subject?.trim() ||
     (orig.subject?.startsWith("Re:") ? orig.subject : `Re: ${orig.subject || ""}`);
 
-  const insert = db.prepare(`
+  const info = await db.prepare(`
     INSERT INTO history
       (student_name, email, company, role, subject, body, status, template_id, batch_id, in_reply_to)
     VALUES (?, ?, ?, ?, ?, ?, 'sending', NULL, ?, ?)
-  `);
-  const info = insert.run(
-    orig.student_name || "",
-    orig.email,
-    orig.company || "",
-    orig.role || "",
-    subj,
-    body,
-    `reply-${orig.id}`,
-    orig.message_id || null
+    RETURNING id
+  `).run(
+    orig.student_name || "", orig.email, orig.company || "", orig.role || "",
+    subj, body, `reply-${orig.id}`, orig.message_id || null
   );
   const newId = info.lastInsertRowid;
 
   try {
     const result = await sendOne({
-      to: orig.email,
-      subject: subj,
-      body,
-      inReplyTo: orig.message_id || null,
+      to: orig.email, subject: subj, body, inReplyTo: orig.message_id || null,
     });
-    db.prepare(
-      `UPDATE history
-       SET status = 'sent', sent_at = datetime('now'), message_id = ?
-       WHERE id = ?`
+    await db.prepare(
+      `UPDATE history SET status = 'sent', sent_at = datetime('now'), message_id = ? WHERE id = ?`
     ).run(result?.messageId || null, newId);
 
-    db.prepare(
+    await db.prepare(
       "UPDATE companies SET last_contact_date = date('now'), updated_at = datetime('now') WHERE hr_email = ?"
     ).run(orig.email);
 
     res.json({ ok: true, id: newId, threaded: Boolean(orig.message_id) });
   } catch (err) {
-    db.prepare("UPDATE history SET status = 'failed', error = ? WHERE id = ?").run(
-      err.message,
-      newId
-    );
+    await db.prepare("UPDATE history SET status = 'failed', error = ? WHERE id = ?").run(err.message, newId);
     res.status(500).json({ ok: false, message: err.message });
   }
 });
 
 /** Manual override when a reply arrived somewhere the poller can't see it. */
-router.post("/:id/mark-replied", (req, res) => {
-  const result = db
-    .prepare(
+router.post("/:id/mark-replied", async (req, res, next) => {
+  try {
+    const result = await db.prepare(
       `UPDATE history
        SET replied_at = datetime('now'),
            reply_from = COALESCE(reply_from, email),
            reply_snippet = COALESCE(reply_snippet, 'Marked manually')
        WHERE id = ?`
-    )
-    .run(req.params.id);
-  res.json({ ok: result.changes > 0 });
+    ).run(req.params.id);
+    res.json({ ok: result.changes > 0 });
+  } catch (err) { next(err); }
 });
 
 /** Undo a wrong match (the sender fallback can occasionally misfire). */
-router.post("/:id/unmark-replied", (req, res) => {
-  const result = db
-    .prepare(
+router.post("/:id/unmark-replied", async (req, res, next) => {
+  try {
+    const result = await db.prepare(
       `UPDATE history
        SET replied_at = NULL, reply_from = NULL, reply_snippet = NULL
        WHERE id = ?`
-    )
-    .run(req.params.id);
-  res.json({ ok: result.changes > 0 });
+    ).run(req.params.id);
+    res.json({ ok: result.changes > 0 });
+  } catch (err) { next(err); }
 });
 
 export default router;

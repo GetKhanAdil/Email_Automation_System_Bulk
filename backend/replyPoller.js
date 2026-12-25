@@ -79,9 +79,11 @@ const markReplied = db.prepare(`
 // One row per incoming reply. Ignored silently if this (history_id, imap_uid)
 // pair already exists, so re-polling never duplicates a reply.
 const insertReply = db.prepare(`
-  INSERT OR IGNORE INTO replies
+  INSERT INTO replies
     (history_id, imap_uid, from_addr, subject, body, received_at)
   VALUES (?, ?, ?, ?, ?, ?)
+  ON CONFLICT (history_id, imap_uid) DO NOTHING
+  RETURNING id
 `);
 
 const touchCompanyReply = db.prepare(`
@@ -107,7 +109,7 @@ const findAnyBySender = db.prepare(`
  * the history row keeps a snapshot of the LATEST reply for the list view.
  * Returns { how, id, replyStored } or null.
  */
-function attributeReply({ envelope, headers, body, uid }) {
+async function attributeReply({ envelope, headers, body, uid }) {
   const referenced = [
     ...extractReferencedIds(headers["in-reply-to"]),
     ...extractReferencedIds(headers["references"]),
@@ -120,13 +122,13 @@ function attributeReply({ envelope, headers, body, uid }) {
   const subject = String(envelope?.subject || "").slice(0, 200);
   const text = body || subject;
 
-  const store = (row, how) => {
-    const ins = insertReply.run(row.id, uid ?? null, from, subject, text, receivedAt);
+  const store = async (row, how) => {
+    const ins = await insertReply.run(row.id, uid ?? null, from, subject, text, receivedAt);
     // Only update snapshot / company / return "new" when this reply is actually
     // new (INSERT OR IGNORE made a row). Re-polls change nothing.
     if (ins.changes) {
-      markReplied.run(receivedAt, from, subject, text, row.id);
-      touchCompanyReply.run(row.email);
+      await markReplied.run(receivedAt, from, subject, text, row.id);
+      await touchCompanyReply.run(row.email);
       return { how, id: row.id, replyId: ins.lastInsertRowid };
     }
     return null;
@@ -134,14 +136,14 @@ function attributeReply({ envelope, headers, body, uid }) {
 
   // 1. exact header match
   for (const refId of referenced) {
-    const row = findByMessageId.get(refId);
-    if (row) return store(row, "header");
+    const row = await findByMessageId.get(refId);
+    if (row) return await store(row, "header");
   }
 
   // 2. sender fallback
   if (from) {
-    const row = findAnyBySender.get(from);
-    if (row) return store(row, "sender");
+    const row = await findAnyBySender.get(from);
+    if (row) return await store(row, "sender");
   }
 
   return null;
@@ -193,7 +195,7 @@ export async function pollReplies({ autoClassify = false } = {}) {
 
       // First ever run: don't crawl the entire inbox, start from now.
       if (!lastUid) {
-        updateSettings({
+        await updateSettings({
           imap_last_uid: String(client.mailbox.uidNext - 1),
           imap_uid_validity: currentValidity,
           imap_last_poll: new Date().toISOString(),
@@ -238,7 +240,7 @@ export async function pollReplies({ autoClassify = false } = {}) {
           /* body is a nice-to-have; attribution still works without it */
         }
 
-        const matched = attributeReply({
+        const matched = await attributeReply({
           envelope: msg.envelope,
           headers: msg.headers,
           body,
@@ -250,7 +252,7 @@ export async function pollReplies({ autoClassify = false } = {}) {
         else stats.unmatched++;
       }
 
-      updateSettings({
+      await updateSettings({
         imap_last_uid: String(highestUid),
         imap_uid_validity: currentValidity,
         imap_last_poll: new Date().toISOString(),

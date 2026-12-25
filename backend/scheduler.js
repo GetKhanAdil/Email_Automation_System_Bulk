@@ -30,8 +30,8 @@ let running = false;
  * Rows left in 'sending' after a crash or restart would otherwise sit there
  * forever. Put them back to 'pending' so the next tick retries them.
  */
-function requeueStuckRows() {
-  const res = db
+async function requeueStuckRows() {
+  const res = await db
     .prepare(
       `UPDATE history
        SET status = 'pending'
@@ -60,9 +60,9 @@ async function tick() {
   running = true;
 
   try {
-    requeueStuckRows();
+    await requeueStuckRows();
 
-    const due = db
+    const due = await db
       .prepare(
         `SELECT * FROM history
          WHERE status = 'pending'
@@ -81,7 +81,7 @@ async function tick() {
 
     for (const item of due) {
       // If anything else already took this row, skip it — never send twice.
-      if (claim.run(item.id).changes === 0) continue;
+      if ((await claim.run(item.id)).changes === 0) continue;
 
       try {
         const result = await sendOne({
@@ -92,13 +92,13 @@ async function tick() {
           inReplyTo: item.in_reply_to || null,
         });
 
-        db.prepare(
+        await db.prepare(
           `UPDATE history
            SET status = 'sent', sent_at = datetime('now'), error = NULL, message_id = ?
            WHERE id = ?`
         ).run(result?.messageId || null, item.id);
 
-        db.prepare(
+        await db.prepare(
           `UPDATE companies
            SET last_contact_date = date('now'),
                status = CASE WHEN status = 'New' THEN 'Contacted' ELSE status END,
@@ -106,7 +106,7 @@ async function tick() {
            WHERE hr_email = ?`
         ).run(item.email);
       } catch (err) {
-        db.prepare("UPDATE history SET status = 'failed', error = ? WHERE id = ?").run(
+        await db.prepare("UPDATE history SET status = 'failed', error = ? WHERE id = ?").run(
           err.message,
           item.id
         );
@@ -121,7 +121,15 @@ async function tick() {
   }
 }
 
+let schedulerTimer = null;
+
 export function startScheduler() {
-  setInterval(tick, TICK_MS);
+  if (schedulerTimer) return;
+  schedulerTimer = setInterval(tick, TICK_MS);
   console.log("  Scheduler started (checks every 30s for due emails)");
+}
+
+export function stopScheduler() {
+  if (schedulerTimer) clearInterval(schedulerTimer);
+  schedulerTimer = null;
 }
