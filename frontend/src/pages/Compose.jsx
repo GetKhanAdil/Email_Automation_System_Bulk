@@ -108,7 +108,11 @@ export default function Compose() {
       toast.error("Select a template and import recipients first");
       return;
     }
-    const { data } = await api.post("/send/preview", { templateId, rows });
+    if (!selectedRows.length) {
+      toast.error("No recipients selected");
+      return;
+    }
+    const { data } = await api.post("/send/preview", { templateId, rows: selectedRows });
     setPreview(data.preview);
   };
 

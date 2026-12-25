@@ -104,6 +104,27 @@ addColumnIfMissing("history", "ai_intro", "TEXT");
 addColumnIfMissing("history", "reply_category", "TEXT");
 addColumnIfMissing("history", "reply_cache_key", "TEXT");
 
+// ---- Individual replies (Option B) ----
+// One row per incoming reply, linked to the sent history row. Lets a single
+// outreach thread hold many replies instead of overwriting one reply_body.
+// imap_uid + history_id is unique so the same message is never stored twice.
+db.exec(`
+  CREATE TABLE IF NOT EXISTS replies (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    history_id INTEGER NOT NULL,
+    imap_uid INTEGER,
+    from_addr TEXT,
+    subject TEXT,
+    body TEXT,
+    received_at TEXT,
+    category TEXT,
+    cache_key TEXT,
+    created_at TEXT DEFAULT (datetime('now')),
+    UNIQUE(history_id, imap_uid)
+  );
+  CREATE INDEX IF NOT EXISTS idx_replies_history ON replies(history_id);
+`);
+
 db.exec(`
   CREATE INDEX IF NOT EXISTS idx_history_message_id ON history(message_id);
   CREATE INDEX IF NOT EXISTS idx_history_email       ON history(email);

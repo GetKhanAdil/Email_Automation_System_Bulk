@@ -3,7 +3,7 @@ import db from "../db/database.js";
 import { getSettings } from "../db/settings.js";
 import { generateMany } from "../aiIntro.js";
 import { hasKeys } from "../groq.js";
-import { classifyReply, suggestReply } from "../replyAI.js";
+import { classifyReply, classifyReplyRow, suggestReply } from "../replyAI.js";
 
 const router = Router();
 
@@ -43,14 +43,31 @@ router.post("/classify/:id", async (req, res) => {
 });
 
 router.post("/classify-pending", async (req, res) => {
-  const rows = db.prepare(
-    `SELECT id FROM history WHERE replied_at IS NOT NULL AND (reply_category IS NULL OR reply_category = '') LIMIT 50`
-  ).all();
   let done = 0; const errors = [];
-  for (const r of rows) {
-    try { await classifyReply(r.id); done++; }
-    catch (err) { errors.push({ id: r.id, error: err.message }); }
+
+  // New per-reply rows.
+  const replyRows = db.prepare(
+    `SELECT id FROM replies WHERE category IS NULL OR category = '' LIMIT 100`
+  ).all();
+  for (const r of replyRows) {
+    try { await classifyReplyRow(r.id); done++; }
+    catch (err) { errors.push({ reply: r.id, error: err.message }); }
   }
+
+  // Legacy: replies detected before the replies table existed live only on the
+  // history row. Classify those too so nothing is left unlabeled.
+  const legacy = db.prepare(
+    `SELECT id FROM history
+     WHERE replied_at IS NOT NULL
+       AND (reply_category IS NULL OR reply_category = '')
+       AND id NOT IN (SELECT DISTINCT history_id FROM replies)
+     LIMIT 100`
+  ).all();
+  for (const r of legacy) {
+    try { await classifyReply(r.id); done++; }
+    catch (err) { errors.push({ history: r.id, error: err.message }); }
+  }
+
   res.json({ ok: true, classified: done, errors });
 });
 

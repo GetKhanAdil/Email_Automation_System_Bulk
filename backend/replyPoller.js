@@ -68,19 +68,20 @@ const findByMessageId = db.prepare(`
   LIMIT 1
 `);
 
-const findBySender = db.prepare(`
-  SELECT id, email FROM history
-  WHERE lower(email) = ?
-    AND status = 'sent'
-    AND replied_at IS NULL
-  ORDER BY sent_at ASC
-  LIMIT 1
-`);
 
+// Latest-reply snapshot on the history row (for list view + quick status).
 const markReplied = db.prepare(`
   UPDATE history
   SET replied_at = ?, reply_from = ?, reply_snippet = ?, reply_body = ?
-  WHERE id = ? AND replied_at IS NULL
+  WHERE id = ?
+`);
+
+// One row per incoming reply. Ignored silently if this (history_id, imap_uid)
+// pair already exists, so re-polling never duplicates a reply.
+const insertReply = db.prepare(`
+  INSERT OR IGNORE INTO replies
+    (history_id, imap_uid, from_addr, subject, body, received_at)
+  VALUES (?, ?, ?, ?, ?, ?)
 `);
 
 const touchCompanyReply = db.prepare(`
@@ -91,11 +92,22 @@ const touchCompanyReply = db.prepare(`
   WHERE hr_email = ?
 `);
 
+// For sender fallback: any sent mail to this address (most recent first).
+// No "un-replied" filter now — a thread can hold many replies.
+const findAnyBySender = db.prepare(`
+  SELECT id, email FROM history
+  WHERE lower(email) = ? AND status = 'sent'
+  ORDER BY sent_at DESC
+  LIMIT 1
+`);
+
 /**
- * Given one inbound message, find the history row it answers and mark it.
- * Returns 'header' | 'sender' | null depending on how it matched.
+ * Store one inbound message as a reply on the history row it answers.
+ * Each reply is inserted into the `replies` table (deduped by imap_uid), and
+ * the history row keeps a snapshot of the LATEST reply for the list view.
+ * Returns { how, id, replyStored } or null.
  */
-function attributeReply({ envelope, headers, body }) {
+function attributeReply({ envelope, headers, body, uid }) {
   const referenced = [
     ...extractReferencedIds(headers["in-reply-to"]),
     ...extractReferencedIds(headers["references"]),
@@ -105,26 +117,31 @@ function attributeReply({ envelope, headers, body }) {
     ? new Date(envelope.date).toISOString().replace("T", " ").slice(0, 19)
     : new Date().toISOString().replace("T", " ").slice(0, 19);
   const from = senderAddress(envelope);
-  const snippet = String(envelope?.subject || "").slice(0, 200);
+  const subject = String(envelope?.subject || "").slice(0, 200);
+  const text = body || subject;
+
+  const store = (row, how) => {
+    const ins = insertReply.run(row.id, uid ?? null, from, subject, text, receivedAt);
+    // Only update snapshot / company / return "new" when this reply is actually
+    // new (INSERT OR IGNORE made a row). Re-polls change nothing.
+    if (ins.changes) {
+      markReplied.run(receivedAt, from, subject, text, row.id);
+      touchCompanyReply.run(row.email);
+      return { how, id: row.id, replyId: ins.lastInsertRowid };
+    }
+    return null;
+  };
 
   // 1. exact header match
   for (const refId of referenced) {
     const row = findByMessageId.get(refId);
-    if (row) {
-      const res = markReplied.run(receivedAt, from, snippet, body, row.id);
-      if (res.changes) touchCompanyReply.run(row.email);
-      return res.changes ? "header" : null;
-    }
+    if (row) return store(row, "header");
   }
 
   // 2. sender fallback
   if (from) {
-    const row = findBySender.get(from);
-    if (row) {
-      const res = markReplied.run(receivedAt, from, snippet, body, row.id);
-      if (res.changes) touchCompanyReply.run(row.email);
-      return res.changes ? "sender" : null;
-    }
+    const row = findAnyBySender.get(from);
+    if (row) return store(row, "sender");
   }
 
   return null;
@@ -150,12 +167,13 @@ function imapConfig() {
  * Fetch new mail since the last poll and attribute it.
  * Uses UID-based paging so nothing is re-processed and nothing is skipped.
  */
-export async function pollReplies() {
+export async function pollReplies({ autoClassify = false } = {}) {
   if (polling) return { skipped: true, reason: "already running" };
   polling = true;
 
   let client;
   const stats = { scanned: 0, matchedByHeader: 0, matchedBySender: 0, unmatched: 0 };
+  const newlyMatched = []; // history ids of replies detected in this poll
 
   try {
     client = new ImapFlow(imapConfig());
@@ -220,14 +238,15 @@ export async function pollReplies() {
           /* body is a nice-to-have; attribution still works without it */
         }
 
-        const how = attributeReply({
+        const matched = attributeReply({
           envelope: msg.envelope,
           headers: msg.headers,
           body,
+          uid: msg.uid,
         });
 
-        if (how === "header") stats.matchedByHeader++;
-        else if (how === "sender") stats.matchedBySender++;
+        if (matched?.how === "header") { stats.matchedByHeader++; newlyMatched.push(matched.replyId); }
+        else if (matched?.how === "sender") { stats.matchedBySender++; newlyMatched.push(matched.replyId); }
         else stats.unmatched++;
       }
 
@@ -238,6 +257,14 @@ export async function pollReplies() {
       });
     } finally {
       lock.release();
+    }
+
+    stats.newlyMatched = newlyMatched.length;
+
+    // Auto-classify the replies we just detected — but don't block the poll on
+    // it. Groq calls run in the background; the UI reflects labels on next load.
+    if (autoClassify && newlyMatched.length) {
+      classifyInBackground(newlyMatched);
     }
 
     return stats;
@@ -253,6 +280,22 @@ export async function pollReplies() {
   }
 }
 
+/**
+ * Classify newly-detected replies without blocking the poll.
+ * Uses a dynamic import so replyPoller and replyAI don't create a load-time
+ * circular dependency, and swallows errors — classification is best-effort.
+ */
+async function classifyInBackground(ids) {
+  try {
+    const { classifyReplyRow } = await import("./replyAI.js");
+    for (const id of ids) {
+      try { await classifyReplyRow(id); } catch { /* skip this one */ }
+    }
+  } catch {
+    /* replyAI unavailable — labels can still be generated manually */
+  }
+}
+
 /** Verify IMAP credentials without processing anything. */
 export async function verifyImap() {
   const client = new ImapFlow(imapConfig());
@@ -264,7 +307,7 @@ export async function verifyImap() {
 export function startReplyPoller() {
   if (timer) return;
   const run = () =>
-    pollReplies().catch((err) =>
+    pollReplies({ autoClassify: true }).catch((err) =>
       console.error("  [replyPoller]", err.message)
     );
 

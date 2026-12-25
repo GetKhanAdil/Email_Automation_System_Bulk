@@ -47,6 +47,7 @@ export default function FollowUps() {
   const [rows, setRows] = useState([]);
   const [selected, setSelected] = useState(() => new Set());
   const [q, setQ] = useState("");
+  const [catFilter, setCatFilter] = useState("all"); // reply category filter
   const [loading, setLoading] = useState(false);
   const [syncing, setSyncing] = useState(false);
   const [thread, setThread] = useState(null);
@@ -81,7 +82,7 @@ export default function FollowUps() {
   };
 
   useEffect(() => { loadSummary(); }, []);
-  useEffect(() => { loadRows(); }, [tab, days]);
+  useEffect(() => { loadRows(); setCatFilter("all"); }, [tab, days]);
 
   const sync = async () => {
     setSyncing(true);
@@ -114,10 +115,18 @@ export default function FollowUps() {
     });
 
   const visible = rows.filter((r) => {
+    if (catFilter !== "all" && (r.reply_category || "unclassified") !== catFilter) return false;
     if (!q) return true;
     const hay = `${r.email} ${r.company} ${r.company_full || ""} ${r.hr_name || ""}`.toLowerCase();
     return hay.includes(q.toLowerCase());
   });
+
+  // Counts per category, for the filter chips (replied tab only).
+  const catCounts = rows.reduce((acc, r) => {
+    const c = r.reply_category || "unclassified";
+    acc[c] = (acc[c] || 0) + 1;
+    return acc;
+  }, {});
 
   const allChecked = visible.length > 0 && visible.every((r) => selected.has(r.id));
   const toggleAll = () =>
@@ -291,6 +300,26 @@ export default function FollowUps() {
                 {[3, 5, 7, 10, 14].map((d) => (
                   <option key={d} value={d}>{d} days</option>
                 ))}
+              </select>
+            </label>
+          )}
+
+          {tab === "replied" && (
+            <label className="flex items-center gap-2 text-sm text-slate-500">
+              Category
+              <select
+                className="input w-auto py-1"
+                value={catFilter}
+                onChange={(e) => setCatFilter(e.target.value)}
+              >
+                <option value="all">All ({rows.length})</option>
+                {["interested", "needs_info", "declined", "auto_reply", "other", "unclassified"]
+                  .filter((c) => catCounts[c])
+                  .map((c) => (
+                    <option key={c} value={c}>
+                      {c.replace("_", " ")} ({catCounts[c]})
+                    </option>
+                  ))}
               </select>
             </label>
           )}
@@ -479,8 +508,30 @@ export default function FollowUps() {
                   </pre>
                 </div>
 
-                {/* Reply */}
-                {thread.replied_at ? (
+                {/* Replies — full conversation (Option B) */}
+                {thread.replies?.length > 0 ? (
+                  <div className="mb-4 space-y-2">
+                    {thread.replies.map((rep) => (
+                      <div key={rep.id} className="card border-green-200 p-4 dark:border-green-900">
+                        <div className="mb-2 flex items-center justify-between text-xs text-slate-500">
+                          <span className="font-semibold uppercase tracking-wide text-green-600 dark:text-green-400">
+                            Reply from {rep.from_addr}
+                            {rep.category && (
+                              <span className="ml-2 rounded bg-slate-200 px-1.5 py-0.5 text-[10px] font-medium normal-case text-slate-600 dark:bg-slate-700 dark:text-slate-300">
+                                {rep.category.replace("_", " ")}
+                              </span>
+                            )}
+                          </span>
+                          <span>{fmt(rep.received_at)}</span>
+                        </div>
+                        <pre className="max-h-60 overflow-y-auto whitespace-pre-wrap break-words font-sans text-sm text-slate-700 dark:text-slate-200">
+                          {rep.body || "(no text)"}
+                        </pre>
+                      </div>
+                    ))}
+                  </div>
+                ) : thread.replied_at ? (
+                  /* Fallback for replies detected before the replies table existed */
                   <div className="card mb-4 border-green-200 p-4 dark:border-green-900">
                     <div className="mb-2 flex items-center justify-between text-xs text-slate-500">
                       <span className="font-semibold uppercase tracking-wide text-green-600 dark:text-green-400">
@@ -494,7 +545,7 @@ export default function FollowUps() {
                       <span>{fmt(thread.replied_at)}</span>
                     </div>
                     <pre className="max-h-72 overflow-y-auto whitespace-pre-wrap break-words font-sans text-sm text-slate-700 dark:text-slate-200">
-                      {thread.reply_body || thread.reply_snippet || "(No text captured — this reply arrived before body capture was added.)"}
+                      {thread.reply_body || thread.reply_snippet || "(No text captured.)"}
                     </pre>
                   </div>
                 ) : (
@@ -507,7 +558,7 @@ export default function FollowUps() {
                     <label className="label mb-0">
                       {thread.replied_at ? "Reply" : "Send a follow-up"}
                     </label>
-                    {thread.replied_at && (
+                    {(thread.replied_at || thread.replies?.length > 0) && (
                       <button
                         className="btn btn-ghost px-2 py-1 text-xs"
                         onClick={suggestReply}

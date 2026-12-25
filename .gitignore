@@ -13,3 +13,4 @@ backend/db/*.db-shm
 backend/attachments/
 backend/uploads/
 .env
+backend/.env

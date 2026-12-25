@@ -9,7 +9,7 @@ const router = Router();
 /** Trigger a poll immediately instead of waiting for the 3-minute timer. */
 router.post("/sync", async (req, res) => {
   try {
-    const stats = await pollReplies();
+    const stats = await pollReplies({ autoClassify: true });
     res.json({ ok: true, ...stats });
   } catch (err) {
     // Surface the real reason in the server log — the toast only has room for
@@ -116,7 +116,16 @@ router.get("/:id/thread", (req, res) => {
     )
     .all(row.email, row.id);
 
-  res.json({ ...row, related });
+  // All replies to this thread, oldest first (Option B: full conversation).
+  const replies = db
+    .prepare(
+      `SELECT id, from_addr, subject, body, received_at, category
+       FROM replies WHERE history_id = ?
+       ORDER BY received_at ASC, id ASC`
+    )
+    .all(row.id);
+
+  res.json({ ...row, related, replies });
 });
 
 /**
