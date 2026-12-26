@@ -12,38 +12,42 @@ import Settings from "./pages/Settings.jsx";
 import Calendar from "./pages/Calendar.jsx";
 import FollowUps from "./pages/FollowUps.jsx";
 
-// Login is optional: set to false to skip it entirely.
-const REQUIRE_LOGIN = true;
-
 export default function App() {
-  const [authed, setAuthed] = useState(!REQUIRE_LOGIN);
+  const [authed, setAuthed] = useState(false);
+  const [role, setRole] = useState("guest");
 
   useEffect(() => {
-    if (!REQUIRE_LOGIN) return;
-    if (localStorage.getItem("mf_token")) setAuthed(true);
+    if (localStorage.getItem("mf_token")) {
+      setAuthed(true);
+      setRole(localStorage.getItem("mf_role") || "guest");
+    }
   }, []);
 
   const logout = () => {
     localStorage.removeItem("mf_token");
+    localStorage.removeItem("mf_role");
     setAuthed(false);
   };
 
-  if (REQUIRE_LOGIN && !authed) {
-    return <Login onSuccess={() => setAuthed(true)} />;
+  if (!authed) {
+    return <Login onSuccess={(r) => { setRole(r || "guest"); setAuthed(true); }} />;
   }
 
+  const isOwner = role === "owner";
+
   return (
-    <Layout onLogout={REQUIRE_LOGIN ? logout : null}>
+    <Layout onLogout={logout} role={role}>
       <Routes>
         <Route path="/" element={<Dashboard />} />
         <Route path="/companies" element={<Companies />} />
         <Route path="/compose" element={<Compose />} />
         <Route path="/templates" element={<Templates />} />
-        <Route path="/follow-ups" element={<FollowUps />} />
+        {/* Reply detection runs on the owner's inbox — owner only */}
+        {isOwner && <Route path="/follow-ups" element={<FollowUps />} />}
         <Route path="/history" element={<History />} />
         <Route path="/calendar" element={<Calendar />} />
         <Route path="/analytics" element={<Analytics />} />
-        <Route path="/settings" element={<Settings />} />
+        <Route path="/settings" element={<Settings role={role} />} />
         <Route path="*" element={<Navigate to="/" replace />} />
       </Routes>
     </Layout>

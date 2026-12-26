@@ -3,8 +3,9 @@ import { api } from "../lib/api.js";
 import { useToast } from "../lib/toast.jsx";
 import { IconCheck } from "../components/Icons.jsx";
 
-export default function Settings() {
+export default function Settings({ role = "owner" }) {
   const toast = useToast();
+  const isGuest = role !== "owner";
   const [s, setS] = useState(null);
   const [testing, setTesting] = useState(false);
 
@@ -47,6 +48,16 @@ export default function Settings() {
         <h1 className="text-2xl font-extrabold">Settings</h1>
         <p className="text-sm text-slate-500">Gmail SMTP credentials & signature</p>
       </div>
+
+      {isGuest && (
+        <div className="rounded-xl border border-amber-300 bg-amber-50 p-4 text-sm text-amber-900 dark:border-amber-800 dark:bg-amber-900/30 dark:text-amber-200">
+          <strong>You're using MailFlow as a guest.</strong> Enter your <em>own</em> Gmail
+          address + app password and Groq API key below to send emails and use AI. These
+          are kept only for your current session — they are never saved to the owner's
+          account, and you can't see or use the owner's keys. Scheduling and reply
+          detection are owner-only.
+        </div>
+      )}
 
       <div className="card space-y-4 p-5">
         <h2 className="font-bold">Gmail Connection</h2>

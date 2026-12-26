@@ -1,25 +1,29 @@
 import nodemailer from "nodemailer";
 import { getSettings } from "./db/settings.js";
+import { getCreds } from "./auth/creds.js";
 
 /**
- * Build a nodemailer transporter from the stored Gmail SMTP settings.
+ * Build a nodemailer transporter from the ACTING user's Gmail SMTP credentials
+ * (owner -> stored Settings; guest -> the creds they typed in this session).
  * Uses a Gmail App Password (not the account password).
  */
 export function buildTransporter() {
-  const s = getSettings();
-  if (!s.gmail_user || !s.gmail_app_password) {
+  const c = getCreds();
+  if (!c.gmail_user || !c.gmail_app_password) {
     throw new Error(
-      "Gmail credentials are not configured. Add them in Settings."
+      c._owner
+        ? "Gmail credentials are not configured. Add them in Settings."
+        : "Add your own Gmail address and app password in Settings to send as a guest."
     );
   }
-  const port = Number(s.smtp_port) || 465;
+  const port = Number(c.smtp_port) || 465;
   return nodemailer.createTransport({
-    host: s.smtp_host || "smtp.gmail.com",
+    host: c.smtp_host || "smtp.gmail.com",
     port,
     secure: port === 465, // true for 465, false for 587
     auth: {
-      user: s.gmail_user,
-      pass: s.gmail_app_password,
+      user: c.gmail_user,
+      pass: c.gmail_app_password,
     },
   });
 }
@@ -126,9 +130,12 @@ function buildFooter(s) {
  */
 export async function sendOne({ to, subject, body, attachments = [], inReplyTo = null }) {
   const s = getSettings();
+  const c = getCreds();
   const transporter = buildTransporter();
   const fromName = s.sender_name || "Placement Cell";
-  const footer = buildFooter(s);
+  // Footer/unsubscribe address must reflect the sending account (guest's own
+  // address when a guest is sending), not the owner's.
+  const footer = buildFooter({ ...s, gmail_user: c.gmail_user });
 
   const headers = {};
 
@@ -147,7 +154,7 @@ export async function sendOne({ to, subject, body, attachments = [], inReplyTo =
   }
 
   const info = await transporter.sendMail({
-    from: `"${fromName}" <${s.gmail_user}>`,
+    from: `"${fromName}" <${c.gmail_user}>`,
     to,
     subject,
     text: markdownToText(body) + footer.text,

@@ -8,6 +8,7 @@ import db from "../db/database.js";
 import { renderTemplate, sendOne, markdownToHtml } from "../mailer.js";
 import { getSettings } from "../db/settings.js";
 import { asyncHandler } from "../middleware/errorHandler.js";
+import { ownerOnly } from "../auth/middleware.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const router = Router();
@@ -196,6 +197,15 @@ router.post("/queue", asyncHandler(async (req, res) => {
   const scheduledAt = rawSchedule
     ? rawSchedule.replace("T", " ").slice(0, 16) + ":00"
     : null;
+
+  // Scheduled sends run later in the background on the OWNER's credentials, so
+  // guests may only send immediately (which runs with their own creds).
+  if (scheduledAt && req.auth?.role !== "owner") {
+    return res.status(403).json({
+      error: "Guests can only send immediately, not schedule. Scheduling uses the owner's account.",
+    });
+  }
+
   const tpl = await db.prepare("SELECT * FROM templates WHERE id = ?").get(templateId);
   if (!tpl) return res.status(404).json({ error: "Template not found" });
   if (!rows.length) return res.status(400).json({ error: "No recipients" });
@@ -335,7 +345,7 @@ router.get("/process/:batchId", async (req, res) => {
 });
 
 /** Batches that are queued but not sent yet (scheduled). */
-router.get("/scheduled", asyncHandler(async (req, res) => {
+router.get("/scheduled", ownerOnly, asyncHandler(async (req, res) => {
   const rows = await db.prepare(
     `SELECT h.batch_id,
             h.scheduled_at,
@@ -356,7 +366,7 @@ router.get("/scheduled", asyncHandler(async (req, res) => {
 }));
 
 /** Cancel a scheduled batch. */
-router.post("/scheduled/:batchId/cancel", asyncHandler(async (req, res) => {
+router.post("/scheduled/:batchId/cancel", ownerOnly, asyncHandler(async (req, res) => {
   const result = await db
     .prepare("UPDATE history SET status = 'cancelled' WHERE batch_id = ? AND status = 'pending'")
     .run(req.params.batchId);
@@ -368,7 +378,7 @@ router.post("/scheduled/:batchId/cancel", asyncHandler(async (req, res) => {
 }));
 
 /** Move a scheduled batch to a different time. */
-router.post("/scheduled/:batchId/reschedule", asyncHandler(async (req, res) => {
+router.post("/scheduled/:batchId/reschedule", ownerOnly, asyncHandler(async (req, res) => {
   const { scheduledAt } = req.body || {};
   if (!scheduledAt) return res.status(400).json({ error: "scheduledAt is required" });
 
@@ -379,7 +389,7 @@ router.post("/scheduled/:batchId/reschedule", asyncHandler(async (req, res) => {
 }));
 
 /** Undo a cancel, as long as nothing has been sent in the meantime. */
-router.post("/scheduled/:batchId/restore", asyncHandler(async (req, res) => {
+router.post("/scheduled/:batchId/restore", ownerOnly, asyncHandler(async (req, res) => {
   const result = await db
     .prepare("UPDATE history SET status = 'pending' WHERE batch_id = ? AND status = 'cancelled'")
     .run(req.params.batchId);

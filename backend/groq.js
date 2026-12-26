@@ -1,4 +1,5 @@
 import { getSettings } from "./db/settings.js";
+import { getCreds } from "./auth/creds.js";
 
 /**
  * Groq client — deprecation-proof model resolution + multi-key rotation.
@@ -40,14 +41,22 @@ export function hasKeys() {
 }
 
 function loadKeys() {
-  // .env first (comma-separated, different accounts), else single Settings key.
+  const creds = getCreds();
+
+  // Guests may ONLY use the key they typed in — never the owner's env/DB keys.
+  if (!creds._owner) {
+    return creds.groq_api_key ? [creds.groq_api_key] : [];
+  }
+
+  // Owner: .env keys first (comma-separated, different accounts), else the
+  // single key saved in Settings.
   const envKeys = (process.env.GROQ_KEYS || "")
     .split(",")
     .map((k) => k.trim())
     .filter(Boolean);
   if (envKeys.length) return envKeys;
 
-  const single = getSettings().groq_api_key;
+  const single = creds.groq_api_key;
   return single ? [single] : [];
 }
 

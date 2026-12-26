@@ -3,9 +3,12 @@ import cors from "cors";
 import { fileURLToPath } from "url";
 import { dirname, join } from "path";
 
+import crypto from "crypto";
 import config from "./config/env.js";
 import db from "./db/database.js";
 import { notFound, errorHandler } from "./middleware/errorHandler.js";
+import { signToken } from "./auth/tokens.js";
+import { authMiddleware, ownerOnly } from "./auth/middleware.js";
 
 import templatesRouter from "./routes/templates.js";
 import settingsRouter from "./routes/settings.js";
@@ -55,13 +58,23 @@ app.get("/api/health", (req, res) =>
   })
 );
 
-// Simple optional login (single shared passcode from env, default "admin")
+// ---- Login (public) ----
+// mode: "owner" needs the owner password; "guest" lets anyone in with a
+// session that can only use credentials they type in themselves.
 app.post("/api/login", (req, res) => {
-  if ((req.body?.passcode || "") === config.APP_PASSCODE) {
-    return res.json({ ok: true, token: "session-" + Date.now() });
+  const { mode, password, passcode } = req.body || {};
+  if (mode === "guest") {
+    return res.json({ ok: true, role: "guest", token: signToken({ role: "guest", sid: crypto.randomUUID() }) });
   }
-  res.status(401).json({ ok: false, message: "Incorrect passcode" });
+  const pass = password ?? passcode ?? "";
+  if (pass === config.OWNER_PASSWORD) {
+    return res.json({ ok: true, role: "owner", token: signToken({ role: "owner" }) });
+  }
+  res.status(401).json({ ok: false, message: "Incorrect password" });
 });
+
+// ---- Everything below requires a token ----
+app.use("/api", authMiddleware);
 
 // ---- API routes ----
 app.use("/api/templates", templatesRouter);
@@ -72,7 +85,7 @@ app.use("/api/history", historyRouter);
 app.use("/api/analytics", analyticsRouter);
 app.use("/api/drafts", draftsRouter);
 app.use("/api/companies", companiesRouter);
-app.use("/api/replies", repliesRouter);
+app.use("/api/replies", ownerOnly, repliesRouter);
 app.use("/api/ai", aiRouter);
 
 // Any unmatched /api/* path is a real 404 (not the SPA fallback).

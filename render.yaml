@@ -28,7 +28,9 @@ services:
         sync: false
       - key: GROQ_KEYS             # comma-separated Groq keys (optional)
         sync: false
-      - key: APP_PASSCODE
+      - key: OWNER_PASSWORD        # password only YOU use to unlock your creds
         sync: false
+      - key: AUTH_SECRET           # long random string to sign login tokens
+        generateValue: true
       - key: DB_TIMEZONE
         value: Asia/Kolkata

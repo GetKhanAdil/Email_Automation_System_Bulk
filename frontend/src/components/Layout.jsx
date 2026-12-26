@@ -19,7 +19,8 @@ const nav = [
   { to: "/settings", label: "Settings", icon: IconSettings },
 ];
 
-export default function Layout({ children, onLogout }) {
+export default function Layout({ children, onLogout, role = "owner" }) {
+  const navItems = nav.filter((n) => role === "owner" || n.to !== "/follow-ups");
   const [dark, setDark] = useState(false);
   const [open, setOpen] = useState(false);
   const navigate = useNavigate();
@@ -47,7 +48,7 @@ export default function Layout({ children, onLogout }) {
           <span className="text-lg font-extrabold tracking-tight">MailFlow</span>
         </div>
         <nav className="flex flex-col gap-1 p-3">
-          {nav.map((n) => (
+          {navItems.map((n) => (
             <NavLink
               key={n.to}
               to={n.to}
@@ -87,6 +88,16 @@ export default function Layout({ children, onLogout }) {
             Placement CRM & Email Automation
           </div>
           <div className="flex items-center gap-2">
+            <span
+              className={`rounded-full px-2.5 py-1 text-xs font-semibold ${
+                role === "owner"
+                  ? "bg-brand-50 text-brand-700 dark:bg-brand-900/40 dark:text-brand-300"
+                  : "bg-amber-100 text-amber-800 dark:bg-amber-900/40 dark:text-amber-300"
+              }`}
+              title={role === "owner" ? "Signed in as owner" : "Guest — uses your own Gmail/Groq keys"}
+            >
+              {role === "owner" ? "Owner" : "Guest"}
+            </span>
             <button className="btn btn-ghost" onClick={toggleTheme} aria-label="Toggle theme">
               {dark ? <IconSun /> : <IconMoon />}
             </button>

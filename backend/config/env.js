@@ -58,8 +58,17 @@ const config = {
   // single-service deploy where the frontend is served from this same origin).
   CORS_ORIGINS: list(process.env.CORS_ORIGINS),
 
-  // Optional shared passcode for the simple login.
+  // Owner login password. Only someone with this gets to use the owner's
+  // stored Gmail/Groq credentials. APP_PASSCODE kept as a backwards-compat alias.
+  OWNER_PASSWORD: process.env.OWNER_PASSWORD || process.env.APP_PASSCODE || "admin",
   APP_PASSCODE: process.env.APP_PASSCODE || "admin",
+
+  // Secret used to sign auth tokens. MUST be set in production (otherwise
+  // tokens are only as strong as the default). Stable value => tokens survive
+  // restarts; change it to log everyone out.
+  AUTH_SECRET:
+    process.env.AUTH_SECRET ||
+    `mailflow-${process.env.OWNER_PASSWORD || process.env.APP_PASSCODE || "admin"}-secret`,
 
   // Background jobs. Both run in-process by default (single-service deploy).
   // When you later split a dedicated worker, run the web service with these
